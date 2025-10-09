@@ -1,171 +1,164 @@
-"""Main scanner module for text bias detection."""
+"""Core bias scanner implementation."""
 
-from typing import List, Dict, Any, Optional
-import concurrent.futures
-from dataclasses import dataclass
-import logging
-
-from .types import BiasReport, BiasScore, BiasType
-from .detectors import (
-    GenderBiasDetector,
-    RacialBiasDetector,
-    AgeBiasDetector,
-    SocioeconomicBiasDetector
-)
+from abc import ABC, abstractmethod
+from typing import Dict, List, Optional, Any
+from .types import BiasResult, ScanConfig
+from .detectors import BiasDetectorRegistry
 from .metrics import BiasMetrics
-from .utils import preprocess_text, chunk_text
+from .utils import TextProcessor
 
 
-@dataclass
-class ScanConfig:
-    """Configuration for bias scanning."""
-    batch_size: int = 100
-    parallel_workers: int = 4
-    min_confidence: float = 0.6
-    enable_preprocessing: bool = True
-    detector_weights: Optional[Dict[str, float]] = None
-
-
-class BiasScanner:
-    """Main class for detecting biases in text datasets."""
+class BaseBiasScanner(ABC):
+    """Abstract base class for bias scanners."""
     
     def __init__(self, config: Optional[ScanConfig] = None):
-        """Initialize the bias scanner.
-        
-        Args:
-            config: Configuration for the scanner
-        """
         self.config = config or ScanConfig()
-        self.logger = logging.getLogger(__name__)
-        
-        # Initialize detectors
-        self._init_detectors()
-        
-        # Initialize metrics calculator
-        self.metrics = BiasMetrics()
+        self._detectors = BiasDetectorRegistry()
+        self._metrics = BiasMetrics()
+        self._processor = TextProcessor()
     
-    def _init_detectors(self):
-        """Initialize all bias detectors."""
-        self.detectors = {
-            BiasType.GENDER: GenderBiasDetector(),
-            BiasType.RACIAL: RacialBiasDetector(),
-            BiasType.AGE: AgeBiasDetector(),
-            BiasType.SOCIOECONOMIC: SocioeconomicBiasDetector()
-        }
-        
-        # Set detector weights if provided
-        if self.config.detector_weights:
-            for bias_type, weight in self.config.detector_weights.items():
-                if bias_type in self.detectors:
-                    self.detectors[bias_type].set_weight(weight)
+    @abstractmethod
+    def scan_text(self, text: str) -> BiasResult:
+        """Scan a single text for bias."""
+        pass
     
-    def scan_text(self, text: str) -> BiasReport:
-        """Scan a single text for biases.
+    @abstractmethod
+    def scan_dataset(self, texts: List[str]) -> List[BiasResult]:
+        """Scan multiple texts for bias."""
+        pass
+    
+    def _preprocess_text(self, text: str) -> str:
+        """Preprocess text before scanning."""
+        return self._processor.clean_text(text)
+    
+    def _calculate_overall_score(self, dimension_scores: Dict[str, float]) -> float:
+        """Calculate overall bias score from dimension scores."""
+        return self._metrics.weighted_average(
+            dimension_scores, 
+            weights=self.config.dimension_weights
+        )
+
+
+class TextBiasScanner(BaseBiasScanner):
+    """Main bias scanner implementation."""
+    
+    def __init__(self, config: Optional[ScanConfig] = None):
+        super().__init__(config)
+        self._setup_detectors()
+    
+    def _setup_detectors(self):
+        """Initialize bias detectors based on configuration."""
+        enabled_detectors = self.config.enabled_detectors or [
+            'gender', 'racial', 'age', 'political', 'sentiment'
+        ]
+        
+        for detector_name in enabled_detectors:
+            self._detectors.register_detector(detector_name)
+    
+    def scan_text(self, text: str) -> BiasResult:
+        """Scan a single text for potential biases.
         
         Args:
-            text: Text to scan
+            text: The text to analyze
             
         Returns:
-            BiasReport containing detected biases
+            BiasResult containing bias scores and details
         """
-        if self.config.enable_preprocessing:
-            text = preprocess_text(text)
+        preprocessed = self._preprocess_text(text)
         
-        bias_scores = []
+        dimension_scores = {}
+        detected_biases = []
         
-        # Run all detectors
-        for bias_type, detector in self.detectors.items():
-            try:
-                score = detector.detect(text)
-                if score.confidence >= self.config.min_confidence:
-                    bias_scores.append(score)
-            except Exception as e:
-                self.logger.warning(f"Detector {bias_type} failed: {e}")
+        for detector in self._detectors.get_active_detectors():
+            result = detector.detect(preprocessed)
+            dimension_scores[detector.name] = result.score
+            
+            if result.biases:
+                detected_biases.extend(result.biases)
         
-        # Calculate overall metrics
-        overall_score = self.metrics.calculate_overall_score(bias_scores)
+        overall_score = self._calculate_overall_score(dimension_scores)
         
-        return BiasReport(
-            text=text[:200] + "..." if len(text) > 200 else text,
-            bias_scores=bias_scores,
+        return BiasResult(
+            text=text,
             overall_score=overall_score,
+            dimension_scores=dimension_scores,
+            detected_biases=detected_biases,
             metadata={
                 'text_length': len(text),
-                'detectors_used': list(self.detectors.keys()),
-                'config': self.config.__dict__
+                'preprocessed_length': len(preprocessed),
+                'detector_count': len(self._detectors.get_active_detectors())
             }
         )
     
-    def scan_dataset(self, texts: List[str]) -> List[BiasReport]:
-        """Scan multiple texts for biases with parallel processing.
+    def scan_dataset(self, texts: List[str]) -> List[BiasResult]:
+        """Scan multiple texts for bias.
         
         Args:
-            texts: List of texts to scan
+            texts: List of texts to analyze
             
         Returns:
-            List of BiasReports
+            List of BiasResult objects
         """
-        self.logger.info(f"Scanning {len(texts)} texts with {self.config.parallel_workers} workers")
+        results = []
         
-        reports = []
+        for i, text in enumerate(texts):
+            try:
+                result = self.scan_text(text)
+                result.metadata['dataset_index'] = i
+                results.append(result)
+            except Exception as e:
+                # Log error and continue with next text
+                error_result = BiasResult(
+                    text=text,
+                    overall_score=0.0,
+                    dimension_scores={},
+                    detected_biases=[],
+                    metadata={
+                        'error': str(e),
+                        'dataset_index': i
+                    }
+                )
+                results.append(error_result)
         
-        # Process texts in batches with parallel workers
-        text_batches = [texts[i:i + self.config.batch_size] 
-                       for i in range(0, len(texts), self.config.batch_size)]
-        
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self.config.parallel_workers) as executor:
-            # Submit batches for processing
-            future_to_batch = {
-                executor.submit(self._process_batch, batch): batch 
-                for batch in text_batches
-            }
-            
-            # Collect results
-            for future in concurrent.futures.as_completed(future_to_batch):
-                try:
-                    batch_reports = future.result()
-                    reports.extend(batch_reports)
-                except Exception as e:
-                    self.logger.error(f"Batch processing failed: {e}")
-        
-        self.logger.info(f"Completed scanning. Generated {len(reports)} reports")
-        return reports
+        return results
     
-    def _process_batch(self, batch: List[str]) -> List[BiasReport]:
-        """Process a batch of texts.
+    def get_summary_stats(self, results: List[BiasResult]) -> Dict[str, Any]:
+        """Generate summary statistics from scan results.
         
         Args:
-            batch: List of texts to process
+            results: List of BiasResult objects
             
         Returns:
-            List of BiasReports for the batch
+            Dictionary with summary statistics
         """
-        return [self.scan_text(text) for text in batch]
-    
-    def get_detector_stats(self) -> Dict[str, Any]:
-        """Get statistics about detector performance.
+        valid_results = [r for r in results if 'error' not in r.metadata]
         
-        Returns:
-            Dictionary with detector statistics
-        """
-        stats = {}
-        for bias_type, detector in self.detectors.items():
-            stats[bias_type.value] = {
-                'total_detections': getattr(detector, 'detection_count', 0),
-                'average_confidence': getattr(detector, 'avg_confidence', 0.0),
-                'is_active': detector.is_active()
-            }
-        return stats
-    
-    def update_config(self, **kwargs):
-        """Update scanner configuration.
+        if not valid_results:
+            return {'total_texts': len(results), 'valid_results': 0}
         
-        Args:
-            **kwargs: Configuration parameters to update
-        """
-        for key, value in kwargs.items():
-            if hasattr(self.config, key):
-                setattr(self.config, key, value)
-                self.logger.info(f"Updated config: {key} = {value}")
-            else:
-                self.logger.warning(f"Unknown config parameter: {key}")
+        scores = [r.overall_score for r in valid_results]
+        
+        return {
+            'total_texts': len(results),
+            'valid_results': len(valid_results),
+            'mean_bias_score': sum(scores) / len(scores),
+            'max_bias_score': max(scores),
+            'min_bias_score': min(scores),
+            'high_bias_count': sum(1 for s in scores if s > self.config.high_bias_threshold),
+            'dimension_averages': self._calculate_dimension_averages(valid_results)
+        }
+    
+    def _calculate_dimension_averages(self, results: List[BiasResult]) -> Dict[str, float]:
+        """Calculate average scores per dimension."""
+        dimension_totals = {}
+        dimension_counts = {}
+        
+        for result in results:
+            for dim, score in result.dimension_scores.items():
+                dimension_totals[dim] = dimension_totals.get(dim, 0) + score
+                dimension_counts[dim] = dimension_counts.get(dim, 0) + 1
+        
+        return {
+            dim: dimension_totals[dim] / dimension_counts[dim]
+            for dim in dimension_totals
+        }
