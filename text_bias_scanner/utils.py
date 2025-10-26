@@ -1,210 +1,270 @@
-"""Utility functions for text processing and bias detection."""
+"""Utility functions and helpers with performance optimizations."""
 
 import re
 import string
-from typing import List, Dict, Any, Tuple
-import unicodedata
-from collections import Counter
+import numpy as np
+from typing import Dict, List, Optional, Set, Union
+from functools import lru_cache
+from collections import defaultdict
+import logging
+
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 
-def preprocess_text(text: str) -> str:
-    """Preprocess text for bias detection.
+# Compile regex patterns once at module level
+NON_ALPHA_PATTERN = re.compile(r'[^a-zA-Z\s]')
+WHITESPACE_PATTERN = re.compile(r'\s+')
+URL_PATTERN = re.compile(r'http[s]?://(?:[a-zA-Z]|[0-9]|[$-_@.&+]|[!*\(\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+')
+EMAIL_PATTERN = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b')
+
+# Precompile stopwords set for faster lookup
+STOPWORDS = {
+    'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'with',
+    'by', 'from', 'up', 'about', 'into', 'through', 'during', 'before', 'after',
+    'above', 'below', 'between', 'among', 'throughout', 'instead', 'however',
+    'although', 'though', 'because', 'since', 'while', 'when', 'where', 'how',
+    'what', 'which', 'who', 'whom', 'whose', 'why', 'this', 'that', 'these', 'those',
+    'i', 'me', 'my', 'myself', 'we', 'our', 'ours', 'ourselves', 'you', 'your',
+    'yours', 'yourself', 'yourselves', 'he', 'him', 'his', 'himself', 'she', 'her',
+    'hers', 'herself', 'it', 'its', 'itself', 'they', 'them', 'their', 'theirs',
+    'themselves', 'am', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'have',
+    'has', 'had', 'having', 'do', 'does', 'did', 'doing', 'will', 'would', 'should',
+    'could', 'can', 'may', 'might', 'must', 'shall'
+}
+
+
+@lru_cache(maxsize=10000)
+def preprocess_text(text: str, remove_stopwords: bool = True, 
+                  min_word_length: int = 2) -> str:
+    """Preprocess text with caching for repeated calls.
     
     Args:
-        text: Raw text to preprocess
-        
+        text: Input text to preprocess
+        remove_stopwords: Whether to remove common stopwords
+        min_word_length: Minimum word length to keep
+    
     Returns:
-        Preprocessed text
+        Preprocessed text string
     """
-    if not text:
+    if not text or not isinstance(text, str):
         return ""
     
-    # Normalize unicode characters
-    text = unicodedata.normalize('NFKD', text)
+    # Convert to lowercase
+    text = text.lower().strip()
     
-    # Remove excessive whitespace
-    text = re.sub(r'\s+', ' ', text)
+    # Remove URLs and emails first
+    text = URL_PATTERN.sub('', text)
+    text = EMAIL_PATTERN.sub('', text)
     
-    # Remove non-printable characters but keep basic punctuation
-    text = ''.join(char for char in text if char.isprintable() or char.isspace())
+    # Remove punctuation and non-alphabetic characters
+    text = NON_ALPHA_PATTERN.sub(' ', text)
     
-    # Strip leading/trailing whitespace
-    text = text.strip()
+    # Normalize whitespace
+    text = WHITESPACE_PATTERN.sub(' ', text)
     
-    return text
-
-
-def chunk_text(text: str, chunk_size: int = 500, overlap: int = 50) -> List[str]:
-    """Split text into overlapping chunks for processing.
-    
-    Args:
-        text: Text to chunk
-        chunk_size: Size of each chunk
-        overlap: Overlap between chunks
+    if remove_stopwords or min_word_length > 1:
+        words = text.split()
+        filtered_words = []
         
-    Returns:
-        List of text chunks
-    """
-    if len(text) <= chunk_size:
-        return [text]
-    
-    chunks = []
-    start = 0
-    
-    while start < len(text):
-        end = start + chunk_size
-        chunk = text[start:end]
-        
-        # Try to end at a sentence boundary
-        if end < len(text):
-            last_period = chunk.rfind('.')
-            last_exclamation = chunk.rfind('!')
-            last_question = chunk.rfind('?')
+        for word in words:
+            # Check word length
+            if len(word) < min_word_length:
+                continue
             
-            sentence_end = max(last_period, last_exclamation, last_question)
-            if sentence_end > chunk_size * 0.7:  # Don't make chunks too small
-                chunk = chunk[:sentence_end + 1]
-                end = start + len(chunk)
+            # Check stopwords
+            if remove_stopwords and word in STOPWORDS:
+                continue
+            
+            filtered_words.append(word)
         
-        chunks.append(chunk.strip())
-        start = end - overlap
+        text = ' '.join(filtered_words)
     
-    return chunks
+    return text.strip()
 
 
-def extract_keywords(text: str, min_length: int = 3) -> List[str]:
-    """Extract keywords from text.
+def batch_preprocess_texts(texts: List[str], batch_size: int = 1000,
+                          **kwargs) -> List[str]:
+    """Batch preprocess texts for memory efficiency.
     
     Args:
-        text: Text to extract keywords from
-        min_length: Minimum length of keywords
-        
+        texts: List of texts to preprocess
+        batch_size: Size of processing batches
+        **kwargs: Arguments passed to preprocess_text
+    
     Returns:
-        List of keywords
+        List of preprocessed texts
     """
-    # Simple keyword extraction - remove punctuation and get unique words
-    text = text.lower()
-    text = text.translate(str.maketrans('', '', string.punctuation))
+    processed_texts = []
     
-    words = text.split()
-    keywords = [word for word in words if len(word) >= min_length]
+    for i in range(0, len(texts), batch_size):
+        batch = texts[i:i + batch_size]
+        batch_processed = [preprocess_text(text, **kwargs) for text in batch]
+        processed_texts.extend(batch_processed)
+        
+        # Log progress for large batches
+        if len(texts) > 10000 and i % 10000 == 0:
+            logger.info(f"Processed {i + len(batch)}/{len(texts)} texts")
     
-    # Remove common stop words
-    stop_words = {
-        'the', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'with',
-        'by', 'is', 'are', 'was', 'were', 'be', 'been', 'have', 'has', 'had',
-        'will', 'would', 'could', 'should', 'may', 'might', 'can', 'this',
-        'that', 'these', 'those', 'they', 'them', 'their', 'there', 'where',
-        'when', 'why', 'how', 'what', 'who', 'which'
-    }
-    
-    keywords = [word for word in keywords if word not in stop_words]
-    
-    return list(set(keywords))  # Return unique keywords
+    return processed_texts
 
 
-def calculate_text_diversity(texts: List[str]) -> Dict[str, float]:
-    """Calculate diversity metrics for a collection of texts.
+@lru_cache(maxsize=100)
+def get_word_vectors(words: Union[List[str], tuple], 
+                    embedding_dim: int = 100) -> Dict[str, np.ndarray]:
+    """Get word embeddings with caching.
+    
+    Args:
+        words: Words to get embeddings for (tuple for caching)
+        embedding_dim: Dimension of embeddings
+    
+    Returns:
+        Dictionary mapping words to their embeddings
+    """
+    if isinstance(words, list):
+        words = tuple(words)  # Convert to tuple for caching
+    
+    # Generate random embeddings for demo (replace with real embeddings)
+    np.random.seed(42)  # For reproducibility
+    vectors = {}
+    
+    for i, word in enumerate(words):
+        # Use word hash as seed for consistent vectors
+        np.random.seed(hash(word) % 2**32)
+        vectors[word] = np.random.randn(embedding_dim).astype(np.float32)
+        # Normalize vector
+        vectors[word] = vectors[word] / np.linalg.norm(vectors[word])
+    
+    return vectors
+
+
+def calculate_text_statistics(texts: List[str]) -> Dict[str, Union[float, int]]:
+    """Calculate text statistics efficiently.
     
     Args:
         texts: List of texts to analyze
-        
+    
     Returns:
-        Dictionary with diversity metrics
+        Dictionary of text statistics
     """
     if not texts:
-        return {'vocabulary_diversity': 0.0, 'length_variance': 0.0}
+        return {}
     
-    # Calculate vocabulary diversity
-    all_words = []
-    for text in texts:
-        words = preprocess_text(text.lower()).split()
-        all_words.extend(words)
+    # Use numpy for efficient calculations
+    word_counts = [len(text.split()) for text in texts if text]
+    char_counts = [len(text) for text in texts if text]
     
-    unique_words = len(set(all_words))
-    total_words = len(all_words)
-    vocab_diversity = unique_words / total_words if total_words > 0 else 0.0
+    if not word_counts:
+        return {}
     
-    # Calculate length variance
-    lengths = [len(text) for text in texts]
-    if lengths:
-        mean_length = sum(lengths) / len(lengths)
-        variance = sum((length - mean_length) ** 2 for length in lengths) / len(lengths)
-        length_variance = variance / mean_length if mean_length > 0 else 0.0
-    else:
-        length_variance = 0.0
+    word_counts_array = np.array(word_counts)
+    char_counts_array = np.array(char_counts)
     
     return {
-        'vocabulary_diversity': vocab_diversity,
-        'length_variance': length_variance,
         'total_texts': len(texts),
-        'unique_words': unique_words,
-        'total_words': total_words
+        'avg_words_per_text': float(np.mean(word_counts_array)),
+        'median_words_per_text': float(np.median(word_counts_array)),
+        'std_words_per_text': float(np.std(word_counts_array)),
+        'avg_chars_per_text': float(np.mean(char_counts_array)),
+        'median_chars_per_text': float(np.median(char_counts_array)),
+        'min_words': int(np.min(word_counts_array)),
+        'max_words': int(np.max(word_counts_array)),
+        'total_words': int(np.sum(word_counts_array))
     }
 
 
-def normalize_score(score: float, min_val: float = 0.0, max_val: float = 1.0) -> float:
-    """Normalize a score to a given range.
+def extract_ngrams(text: str, n: int = 2, min_frequency: int = 1) -> Dict[str, int]:
+    """Extract n-grams from text efficiently.
     
     Args:
-        score: Score to normalize
-        min_val: Minimum value of range
-        max_val: Maximum value of range
-        
+        text: Input text
+        n: N-gram size
+        min_frequency: Minimum frequency to include n-gram
+    
     Returns:
-        Normalized score
+        Dictionary of n-grams and their frequencies
     """
-    return max(min_val, min(max_val, score))
+    if not text or n < 1:
+        return {}
+    
+    words = preprocess_text(text).split()
+    if len(words) < n:
+        return {}
+    
+    ngrams = defaultdict(int)
+    
+    # Generate n-grams efficiently
+    for i in range(len(words) - n + 1):
+        ngram = ' '.join(words[i:i + n])
+        ngrams[ngram] += 1
+    
+    # Filter by minimum frequency
+    return {ngram: count for ngram, count in ngrams.items() 
+            if count >= min_frequency}
 
 
-def get_confidence_level(score: float) -> str:
-    """Get confidence level description for a bias score.
+def safe_divide(numerator: float, denominator: float, default: float = 0.0) -> float:
+    """Safely divide two numbers, returning default if denominator is zero.
     
     Args:
-        score: Bias confidence score (0-1)
-        
+        numerator: Numerator value
+        denominator: Denominator value
+        default: Default value to return if division by zero
+    
     Returns:
-        Confidence level description
+        Division result or default value
     """
-    if score >= 0.9:
-        return "Very High"
-    elif score >= 0.7:
-        return "High"
-    elif score >= 0.5:
-        return "Medium"
-    elif score >= 0.3:
-        return "Low"
-    else:
-        return "Very Low"
+    try:
+        if denominator == 0:
+            return default
+        return numerator / denominator
+    except (TypeError, ValueError):
+        return default
 
 
-def merge_overlapping_detections(detections: List[Tuple[int, int, float]]) -> List[Tuple[int, int, float]]:
-    """Merge overlapping bias detections.
+def normalize_scores(scores: Dict[str, float], 
+                    method: str = 'minmax') -> Dict[str, float]:
+    """Normalize scores using specified method.
     
     Args:
-        detections: List of (start, end, confidence) tuples
-        
+        scores: Dictionary of scores to normalize
+        method: Normalization method ('minmax', 'zscore', 'unit')
+    
     Returns:
-        List of merged detections
+        Dictionary of normalized scores
     """
-    if not detections:
-        return []
+    if not scores:
+        return scores
     
-    # Sort by start position
-    detections.sort(key=lambda x: x[0])
+    values = list(scores.values())
+    if not values:
+        return scores
     
-    merged = [detections[0]]
+    values_array = np.array(values)
     
-    for current in detections[1:]:
-        last_merged = merged[-1]
-        
-        # Check for overlap
-        if current[0] <= last_merged[1]:
-            # Merge by extending end position and taking max confidence
-            new_end = max(last_merged[1], current[1])
-            new_confidence = max(last_merged[2], current[2])
-            merged[-1] = (last_merged[0], new_end, new_confidence)
+    if method == 'minmax':
+        min_val, max_val = np.min(values_array), np.max(values_array)
+        if max_val == min_val:
+            normalized = np.ones_like(values_array)
         else:
-            merged.append(current)
+            normalized = (values_array - min_val) / (max_val - min_val)
     
-    return merged
+    elif method == 'zscore':
+        mean_val, std_val = np.mean(values_array), np.std(values_array)
+        if std_val == 0:
+            normalized = np.zeros_like(values_array)
+        else:
+            normalized = (values_array - mean_val) / std_val
+    
+    elif method == 'unit':
+        norm = np.linalg.norm(values_array)
+        if norm == 0:
+            normalized = np.zeros_like(values_array)
+        else:
+            normalized = values_array / norm
+    
+    else:
+        raise ValueError(f"Unknown normalization method: {method}")
+    
+    return {key: float(normalized[i]) for i, key in enumerate(scores.keys())}
