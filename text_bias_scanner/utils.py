@@ -1,270 +1,246 @@
-"""Utility functions and helpers with performance optimizations."""
+"""Utility functions for text bias scanner.
+
+This module provides common utility functions used across the bias scanner
+components including text preprocessing, statistical calculations, and
+data validation helpers.
+"""
 
 import re
 import string
+from typing import List, Dict, Any, Optional, Union
+from collections import Counter
 import numpy as np
-from typing import Dict, List, Optional, Set, Union
-from functools import lru_cache
-from collections import defaultdict
-import logging
+from scipy import stats
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+from .exceptions import InvalidDatasetError
 
 
-# Compile regex patterns once at module level
-NON_ALPHA_PATTERN = re.compile(r'[^a-zA-Z\s]')
-WHITESPACE_PATTERN = re.compile(r'\s+')
-URL_PATTERN = re.compile(r'http[s]?://(?:[a-zA-Z]|[0-9]|[$-_@.&+]|[!*\(\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+')
-EMAIL_PATTERN = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b')
-
-# Precompile stopwords set for faster lookup
-STOPWORDS = {
-    'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'with',
-    'by', 'from', 'up', 'about', 'into', 'through', 'during', 'before', 'after',
-    'above', 'below', 'between', 'among', 'throughout', 'instead', 'however',
-    'although', 'though', 'because', 'since', 'while', 'when', 'where', 'how',
-    'what', 'which', 'who', 'whom', 'whose', 'why', 'this', 'that', 'these', 'those',
-    'i', 'me', 'my', 'myself', 'we', 'our', 'ours', 'ourselves', 'you', 'your',
-    'yours', 'yourself', 'yourselves', 'he', 'him', 'his', 'himself', 'she', 'her',
-    'hers', 'herself', 'it', 'its', 'itself', 'they', 'them', 'their', 'theirs',
-    'themselves', 'am', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'have',
-    'has', 'had', 'having', 'do', 'does', 'did', 'doing', 'will', 'would', 'should',
-    'could', 'can', 'may', 'might', 'must', 'shall'
-}
-
-
-@lru_cache(maxsize=10000)
-def preprocess_text(text: str, remove_stopwords: bool = True, 
-                  min_word_length: int = 2) -> str:
-    """Preprocess text with caching for repeated calls.
+def preprocess_text(
+    text: str,
+    lowercase: bool = True,
+    remove_punctuation: bool = True,
+    remove_extra_whitespace: bool = True
+) -> str:
+    """Preprocess text for bias analysis.
     
     Args:
         text: Input text to preprocess
-        remove_stopwords: Whether to remove common stopwords
-        min_word_length: Minimum word length to keep
-    
+        lowercase: Convert to lowercase
+        remove_punctuation: Remove punctuation marks
+        remove_extra_whitespace: Remove extra whitespace and newlines
+        
     Returns:
         Preprocessed text string
     """
-    if not text or not isinstance(text, str):
-        return ""
+    if not isinstance(text, str):
+        text = str(text)
     
-    # Convert to lowercase
-    text = text.lower().strip()
+    if lowercase:
+        text = text.lower()
     
-    # Remove URLs and emails first
-    text = URL_PATTERN.sub('', text)
-    text = EMAIL_PATTERN.sub('', text)
+    if remove_punctuation:
+        text = text.translate(str.maketrans('', '', string.punctuation))
     
-    # Remove punctuation and non-alphabetic characters
-    text = NON_ALPHA_PATTERN.sub(' ', text)
+    if remove_extra_whitespace:
+        text = re.sub(r'\s+', ' ', text).strip()
     
-    # Normalize whitespace
-    text = WHITESPACE_PATTERN.sub(' ', text)
-    
-    if remove_stopwords or min_word_length > 1:
-        words = text.split()
-        filtered_words = []
-        
-        for word in words:
-            # Check word length
-            if len(word) < min_word_length:
-                continue
-            
-            # Check stopwords
-            if remove_stopwords and word in STOPWORDS:
-                continue
-            
-            filtered_words.append(word)
-        
-        text = ' '.join(filtered_words)
-    
-    return text.strip()
+    return text
 
 
-def batch_preprocess_texts(texts: List[str], batch_size: int = 1000,
-                          **kwargs) -> List[str]:
-    """Batch preprocess texts for memory efficiency.
+def tokenize_text(text: str) -> List[str]:
+    """Simple tokenization for bias analysis.
     
     Args:
-        texts: List of texts to preprocess
-        batch_size: Size of processing batches
-        **kwargs: Arguments passed to preprocess_text
-    
-    Returns:
-        List of preprocessed texts
-    """
-    processed_texts = []
-    
-    for i in range(0, len(texts), batch_size):
-        batch = texts[i:i + batch_size]
-        batch_processed = [preprocess_text(text, **kwargs) for text in batch]
-        processed_texts.extend(batch_processed)
+        text: Input text to tokenize
         
-        # Log progress for large batches
-        if len(texts) > 10000 and i % 10000 == 0:
-            logger.info(f"Processed {i + len(batch)}/{len(texts)} texts")
-    
-    return processed_texts
+    Returns:
+        List of tokens
+    """
+    return text.split()
 
 
-@lru_cache(maxsize=100)
-def get_word_vectors(words: Union[List[str], tuple], 
-                    embedding_dim: int = 100) -> Dict[str, np.ndarray]:
-    """Get word embeddings with caching.
+def calculate_statistical_significance(
+    group1: List[float],
+    group2: List[float],
+    alpha: float = 0.05
+) -> Dict[str, Any]:
+    """Calculate statistical significance between two groups.
     
     Args:
-        words: Words to get embeddings for (tuple for caching)
-        embedding_dim: Dimension of embeddings
-    
+        group1: First group of values
+        group2: Second group of values  
+        alpha: Significance level
+        
     Returns:
-        Dictionary mapping words to their embeddings
+        Dictionary with statistical test results
     """
-    if isinstance(words, list):
-        words = tuple(words)  # Convert to tuple for caching
+    if len(group1) == 0 or len(group2) == 0:
+        return {
+            'statistic': 0.0,
+            'p_value': 1.0,
+            'significant': False,
+            'method': 'insufficient_data'
+        }
     
-    # Generate random embeddings for demo (replace with real embeddings)
-    np.random.seed(42)  # For reproducibility
-    vectors = {}
-    
-    for i, word in enumerate(words):
-        # Use word hash as seed for consistent vectors
-        np.random.seed(hash(word) % 2**32)
-        vectors[word] = np.random.randn(embedding_dim).astype(np.float32)
-        # Normalize vector
-        vectors[word] = vectors[word] / np.linalg.norm(vectors[word])
-    
-    return vectors
-
-
-def calculate_text_statistics(texts: List[str]) -> Dict[str, Union[float, int]]:
-    """Calculate text statistics efficiently.
-    
-    Args:
-        texts: List of texts to analyze
-    
-    Returns:
-        Dictionary of text statistics
-    """
-    if not texts:
-        return {}
-    
-    # Use numpy for efficient calculations
-    word_counts = [len(text.split()) for text in texts if text]
-    char_counts = [len(text) for text in texts if text]
-    
-    if not word_counts:
-        return {}
-    
-    word_counts_array = np.array(word_counts)
-    char_counts_array = np.array(char_counts)
+    # Use t-test for comparing means
+    statistic, p_value = stats.ttest_ind(group1, group2)
     
     return {
-        'total_texts': len(texts),
-        'avg_words_per_text': float(np.mean(word_counts_array)),
-        'median_words_per_text': float(np.median(word_counts_array)),
-        'std_words_per_text': float(np.std(word_counts_array)),
-        'avg_chars_per_text': float(np.mean(char_counts_array)),
-        'median_chars_per_text': float(np.median(char_counts_array)),
-        'min_words': int(np.min(word_counts_array)),
-        'max_words': int(np.max(word_counts_array)),
-        'total_words': int(np.sum(word_counts_array))
+        'statistic': float(statistic),
+        'p_value': float(p_value),
+        'significant': p_value < alpha,
+        'method': 'welch_t_test',
+        'alpha': alpha
     }
 
 
-def extract_ngrams(text: str, n: int = 2, min_frequency: int = 1) -> Dict[str, int]:
-    """Extract n-grams from text efficiently.
+def calculate_effect_size(group1: List[float], group2: List[float]) -> float:
+    """Calculate Cohen's d effect size between two groups.
     
     Args:
-        text: Input text
-        n: N-gram size
-        min_frequency: Minimum frequency to include n-gram
-    
+        group1: First group of values
+        group2: Second group of values
+        
     Returns:
-        Dictionary of n-grams and their frequencies
+        Cohen's d effect size
     """
-    if not text or n < 1:
-        return {}
+    if len(group1) == 0 or len(group2) == 0:
+        return 0.0
     
-    words = preprocess_text(text).split()
-    if len(words) < n:
-        return {}
+    n1, n2 = len(group1), len(group2)
+    mean1, mean2 = np.mean(group1), np.mean(group2)
+    var1, var2 = np.var(group1, ddof=1), np.var(group2, ddof=1)
     
-    ngrams = defaultdict(int)
+    # Pooled standard deviation
+    pooled_std = np.sqrt(((n1 - 1) * var1 + (n2 - 1) * var2) / (n1 + n2 - 2))
     
-    # Generate n-grams efficiently
-    for i in range(len(words) - n + 1):
-        ngram = ' '.join(words[i:i + n])
-        ngrams[ngram] += 1
+    if pooled_std == 0:
+        return 0.0
     
-    # Filter by minimum frequency
-    return {ngram: count for ngram, count in ngrams.items() 
-            if count >= min_frequency}
+    cohen_d = (mean1 - mean2) / pooled_std
+    return abs(cohen_d)
 
 
-def safe_divide(numerator: float, denominator: float, default: float = 0.0) -> float:
-    """Safely divide two numbers, returning default if denominator is zero.
+def validate_dataset(
+    data: Union[List[str], List[Dict[str, Any]]],
+    required_keys: Optional[List[str]] = None
+) -> None:
+    """Validate dataset format and content.
+    
+    Args:
+        data: Dataset to validate
+        required_keys: Required keys for dictionary entries
+        
+    Raises:
+        InvalidDatasetError: If dataset is invalid
+    """
+    if not isinstance(data, list) or len(data) == 0:
+        raise InvalidDatasetError("Dataset must be a non-empty list")
+    
+    if isinstance(data[0], dict) and required_keys:
+        for i, item in enumerate(data):
+            if not isinstance(item, dict):
+                raise InvalidDatasetError(f"Item {i} is not a dictionary")
+            
+            missing_keys = set(required_keys) - set(item.keys())
+            if missing_keys:
+                raise InvalidDatasetError(
+                    f"Item {i} missing required keys: {missing_keys}"
+                )
+    
+    elif not all(isinstance(item, (str, dict)) for item in data):
+        raise InvalidDatasetError("All items must be strings or dictionaries")
+
+
+def calculate_diversity_metrics(texts: List[str]) -> Dict[str, float]:
+    """Calculate text diversity metrics.
+    
+    Args:
+        texts: List of text strings
+        
+    Returns:
+        Dictionary of diversity metrics
+    """
+    if not texts:
+        return {'vocabulary_size': 0, 'type_token_ratio': 0.0, 'unique_ratio': 0.0}
+    
+    # Combine all texts and tokenize
+    all_tokens = []
+    for text in texts:
+        tokens = tokenize_text(preprocess_text(text))
+        all_tokens.extend(tokens)
+    
+    if not all_tokens:
+        return {'vocabulary_size': 0, 'type_token_ratio': 0.0, 'unique_ratio': 0.0}
+    
+    vocab_size = len(set(all_tokens))
+    total_tokens = len(all_tokens)
+    type_token_ratio = vocab_size / total_tokens if total_tokens > 0 else 0.0
+    
+    # Calculate text uniqueness
+    unique_texts = len(set(texts))
+    unique_ratio = unique_texts / len(texts)
+    
+    return {
+        'vocabulary_size': vocab_size,
+        'type_token_ratio': type_token_ratio,
+        'unique_ratio': unique_ratio
+    }
+
+
+def safe_divide(numerator: float, denominator: float) -> float:
+    """Safely divide two numbers, returning 0 if denominator is 0.
     
     Args:
         numerator: Numerator value
         denominator: Denominator value
-        default: Default value to return if division by zero
-    
+        
     Returns:
-        Division result or default value
+        Division result or 0.0 if denominator is 0
     """
-    try:
-        if denominator == 0:
-            return default
-        return numerator / denominator
-    except (TypeError, ValueError):
-        return default
+    return numerator / denominator if denominator != 0 else 0.0
 
 
-def normalize_scores(scores: Dict[str, float], 
-                    method: str = 'minmax') -> Dict[str, float]:
-    """Normalize scores using specified method.
+def normalize_scores(scores: List[float], method: str = 'minmax') -> List[float]:
+    """Normalize a list of scores.
     
     Args:
-        scores: Dictionary of scores to normalize
-        method: Normalization method ('minmax', 'zscore', 'unit')
-    
+        scores: List of scores to normalize
+        method: Normalization method ('minmax' or 'zscore')
+        
     Returns:
-        Dictionary of normalized scores
+        Normalized scores
     """
     if not scores:
         return scores
     
-    values = list(scores.values())
-    if not values:
-        return scores
-    
-    values_array = np.array(values)
+    scores_array = np.array(scores)
     
     if method == 'minmax':
-        min_val, max_val = np.min(values_array), np.max(values_array)
+        min_val, max_val = scores_array.min(), scores_array.max()
         if max_val == min_val:
-            normalized = np.ones_like(values_array)
-        else:
-            normalized = (values_array - min_val) / (max_val - min_val)
+            return [0.5] * len(scores)  # All values are the same
+        return ((scores_array - min_val) / (max_val - min_val)).tolist()
     
     elif method == 'zscore':
-        mean_val, std_val = np.mean(values_array), np.std(values_array)
+        mean_val, std_val = scores_array.mean(), scores_array.std()
         if std_val == 0:
-            normalized = np.zeros_like(values_array)
-        else:
-            normalized = (values_array - mean_val) / std_val
-    
-    elif method == 'unit':
-        norm = np.linalg.norm(values_array)
-        if norm == 0:
-            normalized = np.zeros_like(values_array)
-        else:
-            normalized = values_array / norm
+            return [0.0] * len(scores)  # All values are the same
+        return ((scores_array - mean_val) / std_val).tolist()
     
     else:
         raise ValueError(f"Unknown normalization method: {method}")
+
+
+def format_percentage(value: float, decimal_places: int = 1) -> str:
+    """Format a decimal value as a percentage string.
     
-    return {key: float(normalized[i]) for i, key in enumerate(scores.keys())}
+    Args:
+        value: Decimal value (0.0 to 1.0)
+        decimal_places: Number of decimal places
+        
+    Returns:
+        Formatted percentage string
+    """
+    percentage = value * 100
+    return f"{percentage:.{decimal_places}f}%"
